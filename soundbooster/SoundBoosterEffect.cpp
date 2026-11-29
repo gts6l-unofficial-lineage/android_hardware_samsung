@@ -696,6 +696,51 @@ static int SoundBoosterLib_GetDescriptor(const effect_uuid_t* uuid,
     return 0;
 }
 
+#if defined(__arm__)
+/*
+ * Two assembly routines of the 32-bit libraries write the gain to d8 and only then save that
+ * register, so they return with its low half changed, which AAPCS does not allow. The library
+ * keeps a factor of its own float conversion there: once the routines run, as they do in modes
+ * 1 and 2 of lib_SoundBooster_ver1000.so, it returns noise instead of the signal.
+ *
+ * The library reaches the routines through its PLT, and this library comes before it in the
+ * lookup order, so the definitions below take their place. They do the same arithmetic:
+ * a saturating doubling multiply by the gain, then a rounding shift right by 16, on blocks of
+ * 16 values.
+ */
+static inline int32_t SoundBooster_normalize(int32_t value, int32_t gain) {
+    int64_t product = (value == INT32_MIN && gain == INT32_MIN)
+                              ? INT64_MAX
+                              : 2 * static_cast<int64_t>(value) * gain;
+    return static_cast<int32_t>((static_cast<uint64_t>(product) + 0x8000) >> 16);
+}
+
+extern "C" __attribute__((visibility("default"))) void SoundBooster_PADRC_NormalizeMono(
+        int32_t* out, const int32_t* in, int32_t gain, int32_t count) {
+    do {
+        for (int i = 0; i < 16; i++) {
+            out[i] = SoundBooster_normalize(in[i], gain);
+        }
+        out += 16;
+        in += 16;
+        count -= 16;
+    } while (count > 0);
+}
+
+extern "C" __attribute__((visibility("default"))) void SoundBooster_PADRC_NormalizeStereo(
+        int32_t* out, const int32_t* in, int32_t gainLeft, int32_t gainRight, int32_t frames) {
+    do {
+        for (int i = 0; i < 8; i++) {
+            out[2 * i] = SoundBooster_normalize(in[2 * i], gainLeft);
+            out[2 * i + 1] = SoundBooster_normalize(in[2 * i + 1], gainRight);
+        }
+        out += 16;
+        in += 16;
+        frames -= 8;
+    } while (frames > 0);
+}
+#endif
+
 static const audio_effect_library_t SOUNDBOOSTER_LIBRARY_INFO = {
         .tag = AUDIO_EFFECT_LIBRARY_TAG,
         .version = EFFECT_LIBRARY_API_VERSION,
