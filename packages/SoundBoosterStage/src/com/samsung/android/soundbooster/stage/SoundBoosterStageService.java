@@ -6,7 +6,10 @@
 package com.samsung.android.soundbooster.stage;
 
 import android.app.Service;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.media.AudioAttributes;
 import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
@@ -37,6 +40,11 @@ public class SoundBoosterStageService extends Service {
     private static final int SB_PRIORITY = 100;
     private static final int SB_SESSION = 0;
 
+    // Gain in millibels that the stream volume applies to the loudest stream playing. The
+    // effect uses it when the device asks for volume tracking.
+    private static final int SB_PARAM_STREAM_GAIN = 0x100;
+    private static final float SB_MIN_STREAM_GAIN_DB = -96.0f;
+
     private AudioManager mAudioManager;
     private TelephonyManager mTelephonyManager;
     private AudioEffect mSbEffect;
@@ -44,10 +52,12 @@ public class SoundBoosterStageService extends Service {
     private PhoneStateListener mPhoneStateListener;
     private AudioManager.AudioPlaybackCallback mPlaybackCallback;
     private AudioDeviceCallback mAudioDeviceCallback;
+    private BroadcastReceiver mVolumeReceiver;
 
     private boolean mLastShouldEnable = false;
     private long mLastUpdateMs = 0;
     private String mBypassReason = "";
+    private int mLastStreamGain = Integer.MIN_VALUE;
     private final Runnable mUpdateRunnable = this::updateStageDebounced;
 
     @Override
@@ -135,6 +145,20 @@ public class SoundBoosterStageService extends Service {
         } catch (Exception e) {
             Log.w(TAG, "registerAudioDeviceCallback failed", e);
         }
+
+        // A change of the volume must reach the effect without the delay of updateStage().
+        mVolumeReceiver =
+                new BroadcastReceiver() {
+                    @Override
+                    public void onReceive(Context context, Intent intent) {
+                        updateStreamGain();
+                    }
+                };
+        IntentFilter volumeFilter = new IntentFilter();
+        volumeFilter.addAction(AudioManager.VOLUME_CHANGED_ACTION);
+        volumeFilter.addAction(AudioManager.STREAM_MUTE_CHANGED_ACTION);
+        volumeFilter.addAction(AudioManager.MASTER_MUTE_CHANGED_ACTION);
+        registerReceiver(mVolumeReceiver, volumeFilter, null, mHandler, Context.RECEIVER_EXPORTED);
     }
 
     private void unregisterListeners() {
@@ -156,9 +180,19 @@ public class SoundBoosterStageService extends Service {
             }
         } catch (Exception ignored) {
         }
+        try {
+            if (mVolumeReceiver != null) {
+                unregisterReceiver(mVolumeReceiver);
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     private void updateStageDebounced() {
+        // The playback callback leads here too. A stream that starts may be louder than the
+        // ones playing, so do not hold its volume back.
+        updateStreamGain();
+
         long now = SystemClock.elapsedRealtime();
         if (now - mLastUpdateMs < 300) {
             mHandler.removeCallbacks(mUpdateRunnable);
@@ -178,6 +212,70 @@ public class SoundBoosterStageService extends Service {
         }
 
         setSbEnabled(shouldEnable);
+        updateStreamGain();
+    }
+
+    /**
+     * Gain of the stream volume on the speaker for the loudest stream that plays, or for media
+     * when nothing plays. It comes from the volume index and the volume curve, so it only
+     * changes when the volume or the set of playing streams does.
+     */
+    private int getStreamGain() {
+        float gainDb = Float.NEGATIVE_INFINITY;
+        boolean playing = false;
+        try {
+            for (AudioPlaybackConfiguration cfg : mAudioManager.getActivePlaybackConfigurations()) {
+                AudioAttributes attr = cfg.getAudioAttributes();
+                if (!cfg.isActive() || attr == null) {
+                    continue;
+                }
+                playing = true;
+                gainDb = Math.max(gainDb, getStreamGainDb(attr.getVolumeControlStream()));
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "getActivePlaybackConfigurations failed", e);
+        }
+        if (!playing) {
+            gainDb = getStreamGainDb(AudioManager.STREAM_MUSIC);
+        }
+        gainDb = Math.max(SB_MIN_STREAM_GAIN_DB, Math.min(0.0f, gainDb));
+        return Math.round(gainDb * 100.0f);
+    }
+
+    private float getStreamGainDb(int stream) {
+        if (stream == AudioManager.USE_DEFAULT_STREAM_TYPE) {
+            stream = AudioManager.STREAM_MUSIC;
+        }
+        try {
+            if (mAudioManager.isStreamMute(stream)) {
+                return Float.NEGATIVE_INFINITY;
+            }
+            float gainDb =
+                    mAudioManager.getStreamVolumeDb(
+                            stream,
+                            mAudioManager.getStreamVolume(stream),
+                            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER);
+            return Float.isNaN(gainDb) ? 0.0f : gainDb;
+        } catch (Exception e) {
+            // Full volume is the safe assumption: it selects the most protective tuning.
+            return 0.0f;
+        }
+    }
+
+    private synchronized void updateStreamGain() {
+        if (mSbEffect == null) {
+            return;
+        }
+        int streamGain = getStreamGain();
+        if (streamGain == mLastStreamGain) {
+            return;
+        }
+        try {
+            mSbEffect.setParameter(SB_PARAM_STREAM_GAIN, streamGain);
+            mLastStreamGain = streamGain;
+        } catch (Exception e) {
+            Log.w(TAG, "setParameter failed", e);
+        }
     }
 
     private boolean shouldEnableSb() {
@@ -352,6 +450,8 @@ public class SoundBoosterStageService extends Service {
                             SB_PRIORITY,
                             SB_SESSION);
             mSbEffect.setEnabled(true);
+            mLastStreamGain = Integer.MIN_VALUE;
+            updateStreamGain();
             Log.i(TAG, "effect created");
         } catch (Exception e) {
             Log.e(TAG, "create failed", e);
