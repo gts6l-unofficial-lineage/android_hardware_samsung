@@ -10,6 +10,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.hardware.display.DisplayManager;
 import android.media.AudioAttributes;
 import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
@@ -21,9 +22,11 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.os.SystemProperties;
 import android.telephony.PhoneStateListener;
 import android.telephony.TelephonyManager;
 import android.util.Log;
+import android.view.Display;
 
 import java.util.List;
 import java.util.UUID;
@@ -45,7 +48,13 @@ public class SoundBoosterStageService extends Service {
     private static final int SB_PARAM_STREAM_GAIN = 0x100;
     private static final float SB_MIN_STREAM_GAIN_DB = -96.0f;
 
+    // Rotation of the display as Surface.ROTATION_*, for devices whose library places the
+    // channels on the speakers itself.
+    private static final int SB_PARAM_ROTATION = 1;
+    private static final String SB_PROP_ROTATION = "ro.vendor.audio.soundbooster.rotation";
+
     private AudioManager mAudioManager;
+    private DisplayManager mDisplayManager;
     private TelephonyManager mTelephonyManager;
     private AudioEffect mSbEffect;
     private Handler mHandler;
@@ -53,11 +62,14 @@ public class SoundBoosterStageService extends Service {
     private AudioManager.AudioPlaybackCallback mPlaybackCallback;
     private AudioDeviceCallback mAudioDeviceCallback;
     private BroadcastReceiver mVolumeReceiver;
+    private DisplayManager.DisplayListener mDisplayListener;
 
     private boolean mLastShouldEnable = false;
     private long mLastUpdateMs = 0;
     private String mBypassReason = "";
     private int mLastStreamGain = Integer.MIN_VALUE;
+    private boolean mReportRotation;
+    private int mLastRotation = -1;
     private final Runnable mUpdateRunnable = this::updateStageDebounced;
 
     @Override
@@ -68,6 +80,8 @@ public class SoundBoosterStageService extends Service {
         mHandler = new Handler(Looper.getMainLooper());
         mAudioManager = getSystemService(AudioManager.class);
         mTelephonyManager = getSystemService(TelephonyManager.class);
+        mDisplayManager = getSystemService(DisplayManager.class);
+        mReportRotation = SystemProperties.getBoolean(SB_PROP_ROTATION, false);
 
         registerListeners();
         mHandler.postDelayed(mUpdateRunnable, 2000);
@@ -159,6 +173,25 @@ public class SoundBoosterStageService extends Service {
         volumeFilter.addAction(AudioManager.STREAM_MUTE_CHANGED_ACTION);
         volumeFilter.addAction(AudioManager.MASTER_MUTE_CHANGED_ACTION);
         registerReceiver(mVolumeReceiver, volumeFilter, null, mHandler, Context.RECEIVER_EXPORTED);
+
+        if (mReportRotation) {
+            mDisplayListener =
+                    new DisplayManager.DisplayListener() {
+                        @Override
+                        public void onDisplayAdded(int displayId) {}
+
+                        @Override
+                        public void onDisplayRemoved(int displayId) {}
+
+                        @Override
+                        public void onDisplayChanged(int displayId) {
+                            if (displayId == Display.DEFAULT_DISPLAY) {
+                                updateRotation();
+                            }
+                        }
+                    };
+            mDisplayManager.registerDisplayListener(mDisplayListener, mHandler);
+        }
     }
 
     private void unregisterListeners() {
@@ -185,6 +218,9 @@ public class SoundBoosterStageService extends Service {
                 unregisterReceiver(mVolumeReceiver);
             }
         } catch (Exception ignored) {
+        }
+        if (mDisplayListener != null) {
+            mDisplayManager.unregisterDisplayListener(mDisplayListener);
         }
     }
 
@@ -273,6 +309,26 @@ public class SoundBoosterStageService extends Service {
         try {
             mSbEffect.setParameter(SB_PARAM_STREAM_GAIN, streamGain);
             mLastStreamGain = streamGain;
+        } catch (Exception e) {
+            Log.w(TAG, "setParameter failed", e);
+        }
+    }
+
+    private synchronized void updateRotation() {
+        if (mSbEffect == null || !mReportRotation) {
+            return;
+        }
+        Display display = mDisplayManager.getDisplay(Display.DEFAULT_DISPLAY);
+        if (display == null) {
+            return;
+        }
+        int rotation = display.getRotation();
+        if (rotation == mLastRotation) {
+            return;
+        }
+        try {
+            mSbEffect.setParameter(SB_PARAM_ROTATION, rotation);
+            mLastRotation = rotation;
         } catch (Exception e) {
             Log.w(TAG, "setParameter failed", e);
         }
@@ -452,6 +508,8 @@ public class SoundBoosterStageService extends Service {
             mSbEffect.setEnabled(true);
             mLastStreamGain = Integer.MIN_VALUE;
             updateStreamGain();
+            mLastRotation = -1;
+            updateRotation();
             Log.i(TAG, "effect created");
         } catch (Exception e) {
             Log.e(TAG, "create failed", e);
