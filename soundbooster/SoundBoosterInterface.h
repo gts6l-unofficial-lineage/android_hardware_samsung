@@ -22,6 +22,12 @@ enum Orientation {
     ORIENTATION_270 = 3,
 };
 
+/*
+ * Layout of the newer libraries. Version 1000 (lib_SoundBooster_ver1000.so) has no SetSEDMode:
+ * its BuffClear and Exe sit one slot lower, and its factory takes the mode alone. Slots 0 to 6
+ * are the same, and compatBuffClear(), compatExe() and SoundBoosterFactory find the rest by
+ * name.
+ */
 class ISoundBooster {
   public:
     /* slot 0 (0x00) */

@@ -6,10 +6,15 @@
 #define LOG_TAG "SoundBoosterEffectPlus"
 
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
+#include <atomic>
+
+#include <cutils/properties.h>
 #include <hardware/audio_effect.h>
 #include <log/log.h>
 #include <system/audio.h>
@@ -35,8 +40,32 @@ static const effect_descriptor_t SOUNDBOOSTER_DESCRIPTOR = {
         "Samsung",
 };
 
+// Engine selected by the factory: 0 is the light one, 1 the music one, which follows the volume
+// in sixteen steps, and 2 the legacy one.
 constexpr uint32_t SB_MODE_DEFAULT = 2;
 constexpr uint32_t SB_MODE_MAX = 2;
+
+// Optional configuration of the device.
+// Engine to use instead of SB_MODE_DEFAULT.
+static const char* const SB_PROP_MODE = "ro.vendor.audio.soundbooster.mode";
+// Volume in dB at each of the sixteen steps, rising and separated by commas. The stock effect
+// carries this table and hands it to the library together with the parameter file. Without
+// it the library spaces the steps 3 dB apart.
+static const char* const SB_PROP_VOLUME_TABLE = "ro.vendor.audio.soundbooster.volume_table";
+// Follow the stream volume that PARAM_STREAM_GAIN reports, see SoundBooster_trackVolume().
+static const char* const SB_PROP_VOLUME_TRACKING = "ro.vendor.audio.soundbooster.volume_tracking";
+
+constexpr size_t SB_VOLUME_STEPS = 16;
+
+constexpr int32_t SB_STREAM_GAIN_UNKNOWN = INT32_MIN;
+// Largest gain that undoes the stream volume. A volume below -50 dB switches the library off.
+constexpr float SB_TRACK_MAX_DB = 48.0f;
+// Level above full scale at which the signal counts as louder than the reported volume.
+constexpr float SB_TRACK_OVER = 1.26f;
+// After that, time to wait before the gain rises again.
+constexpr float SB_TRACK_HOLD_S = 1.0f;
+// Rate at which the gain follows the reported volume.
+constexpr float SB_TRACK_SLEW_DB_PER_S = 20.0f;
 
 enum EffectState {
     EFFECT_STATE_UNINITIALIZED = 0,
@@ -48,6 +77,9 @@ enum EffectParam {
     PARAM_READ_PARAM = 0,
     PARAM_ROTATION = 1,
     PARAM_FLAT_MOTION = 2,
+    // Not a parameter of the stock effect: gain in millibels that the framework applies to
+    // the loudest stream playing, sent by SoundBoosterStage.
+    PARAM_STREAM_GAIN = 0x100,
 };
 
 class SoundBooster {
@@ -57,6 +89,7 @@ class SoundBooster {
 
     int init(uint32_t sampleRate, audio_format_t format);
     int process(void* in, void* out, size_t frames, float volume);
+    bool isFloat() const { return mBitDepth == BIT_DEPTH_FLOAT; }
     void clear();
     void setRotation(int rotation);
     void setFlatMotion(int flat);
@@ -72,6 +105,12 @@ class SoundBooster {
     uint32_t mSampleRate;
     audio_format_t mFormat;
     int mBitDepth;
+    // In the unit of the library: 100 is 0 dB, one less is 1 dB less.
+    float mVolumeTable[SB_VOLUME_STEPS + 1];
+    bool mHasVolumeTable;
+
+    void readVolumeTable();
+    void loadParameter();
 };
 
 SoundBooster::SoundBooster(uint32_t mode)
@@ -81,7 +120,10 @@ SoundBooster::SoundBooster(uint32_t mode)
       mEnabled(false),
       mSampleRate(0),
       mFormat(AUDIO_FORMAT_INVALID),
-      mBitDepth(BIT_DEPTH_NONE) {
+      mBitDepth(BIT_DEPTH_NONE),
+      mVolumeTable{},
+      mHasVolumeTable(false) {
+    readVolumeTable();
     if (mMode > SB_MODE_MAX) {
         ALOGE("Invalid SoundBooster mode %u", mMode);
         mMode = SB_MODE_DEFAULT;
@@ -95,6 +137,36 @@ SoundBooster::~SoundBooster() {
         mInterface = nullptr;
     }
     mEnabled = false;
+}
+
+void SoundBooster::readVolumeTable() {
+    char value[PROPERTY_VALUE_MAX];
+    if (property_get(SB_PROP_VOLUME_TABLE, value, "") <= 0) {
+        return;
+    }
+    const char* pos = value;
+    for (size_t i = 0; i < SB_VOLUME_STEPS; i++) {
+        char* end = nullptr;
+        float db = strtof(pos, &end);
+        bool last = i == SB_VOLUME_STEPS - 1;
+        if (end == pos || *end != (last ? '\0' : ',') || db < -100.0f || db > 0.0f ||
+            (i > 0 && db + 100.0f < mVolumeTable[i - 1] + 1.0f)) {
+            ALOGE("Ignoring %s: need %zu rising values from -100 to 0, at least 1 dB apart",
+                  SB_PROP_VOLUME_TABLE, SB_VOLUME_STEPS);
+            return;
+        }
+        mVolumeTable[i] = db + 100.0f;
+        pos = end + 1;
+    }
+    mHasVolumeTable = true;
+}
+
+void SoundBooster::loadParameter() {
+    if (access(SOUNDBOOSTER_PARAM_FILE, 0) != 0) {
+        ALOGE("Cannot find SoundBoosterParam.txt");
+        return;
+    }
+    mInterface->LoadParameter(SOUNDBOOSTER_PARAM_FILE, 0, mHasVolumeTable ? mVolumeTable : nullptr);
 }
 
 int SoundBooster::init(uint32_t sampleRate, audio_format_t format) {
@@ -119,11 +191,7 @@ int SoundBooster::init(uint32_t sampleRate, audio_format_t format) {
     mInterface->Init(static_cast<BitDepth>(bitDepth));
     mInterface->SamplingRateConfig(static_cast<int>(sampleRate));
 
-    if (access(SOUNDBOOSTER_PARAM_FILE, 0) == 0) {
-        mInterface->LoadParameter(SOUNDBOOSTER_PARAM_FILE, 0, nullptr);
-    } else {
-        ALOGE("Cannot find SoundBoosterParam.txt");
-    }
+    loadParameter();
     return 0;
 }
 
@@ -165,11 +233,7 @@ void SoundBooster::readParam() {
     if (mInterface == nullptr) {
         return;
     }
-    if (access(SOUNDBOOSTER_PARAM_FILE, 0) != 0) {
-        ALOGE("Cannot find SoundBoosterParam.txt");
-        return;
-    }
-    mInterface->LoadParameter(SOUNDBOOSTER_PARAM_FILE, 0, nullptr);
+    loadParameter();
 }
 
 bool SoundBooster::isEnabledDevice(uint32_t device) {
@@ -194,7 +258,93 @@ struct SoundBoosterEffect {
     int32_t flatMotion;
     int32_t spkMode;
     SoundBooster* dsp;
+    uint32_t sampleRate;
+    bool volumeTracking;
+    std::atomic<int32_t> streamGain;
+    float trackGain;
+    uint32_t trackHold;
 };
+
+static uint32_t SoundBooster_defaultMode() {
+    int32_t mode = property_get_int32(SB_PROP_MODE, SB_MODE_DEFAULT);
+    if (mode < 0 || mode > static_cast<int32_t>(SB_MODE_MAX)) {
+        ALOGE("Invalid SoundBooster mode %d in %s", mode, SB_PROP_MODE);
+        return SB_MODE_DEFAULT;
+    }
+    return mode;
+}
+
+/*
+ * The stock framework runs the effect on the mix before it applies the volume, and tells it the
+ * volume: the library works on a full-scale signal and picks the tuning of that volume step.
+ * Here the effect sits behind the stream volume. With volume tracking, the gain that
+ * PARAM_STREAM_GAIN reports is taken out again in front of the library and put back behind it,
+ * and the library is told the volume that was taken out.
+ *
+ * The report is late when a louder stream starts. A signal that would pass full scale by more
+ * than SB_TRACK_OVER is therefore taken as proof of a higher volume: the gain drops at once to
+ * what the signal allows and stays there for a while, so that the library sees a higher volume,
+ * never a lower one, than the one that plays.
+ *
+ * Sets the gains at the start and the end of the buffer, returns the volume in dB.
+ */
+static float SoundBooster_trackVolume(SoundBoosterEffect* e, const float* samples, size_t frames,
+                                      float* gainStart, float* gainEnd) {
+    float want = 1.0f;
+    int32_t streamGain = e->streamGain.load(std::memory_order_relaxed);
+    if (streamGain != SB_STREAM_GAIN_UNKNOWN) {
+        float db = fminf(fmaxf(streamGain * -0.01f, 0.0f), SB_TRACK_MAX_DB);
+        want = powf(10.0f, db / 20.0f);
+    }
+
+    float peak = 0.0f;
+    for (size_t i = 0; i < frames * 2; i++) {
+        peak = fmaxf(peak, fabsf(samples[i]));
+    }
+
+    // The library delays the signal, so the two gains do not cancel while they change. Change
+    // them slowly enough for that not to matter.
+    float seconds = static_cast<float>(frames) / static_cast<float>(e->sampleRate);
+    float slew = powf(10.0f, SB_TRACK_SLEW_DB_PER_S * seconds / 20.0f);
+    float start = e->trackGain;
+    float end = start;
+    if (want <= start) {
+        end = fmaxf(want, start / slew);
+    } else if (e->trackHold > frames) {
+        e->trackHold -= frames;
+    } else {
+        e->trackHold = 0;
+        end = fminf(want, start * slew);
+    }
+
+    if (peak * fmaxf(start, end) > SB_TRACK_OVER) {
+        float limit = fmaxf(1.0f / peak, 1.0f);
+        start = fminf(start, limit);
+        end = fminf(end, limit);
+        e->trackHold = static_cast<uint32_t>(SB_TRACK_HOLD_S * static_cast<float>(e->sampleRate));
+    }
+
+    e->trackGain = end;
+    *gainStart = start;
+    *gainEnd = end;
+    return -20.0f * log10f(end);
+}
+
+static void SoundBooster_applyGain(float* samples, size_t frames, float start, float end,
+                                   bool invert) {
+    if (start == 1.0f && end == 1.0f) {
+        return;
+    }
+    float step = (end - start) / static_cast<float>(frames);
+    for (size_t i = 0; i < frames; i++) {
+        float gain = start + step * static_cast<float>(i + 1);
+        if (invert) {
+            gain = 1.0f / gain;
+        }
+        samples[2 * i] *= gain;
+        samples[2 * i + 1] *= gain;
+    }
+}
 
 static int SoundBooster_process(effect_handle_t self, audio_buffer_t* in, audio_buffer_t* out) {
     SoundBoosterEffect* e = reinterpret_cast<SoundBoosterEffect*>(self);
@@ -225,7 +375,16 @@ static int SoundBooster_process(effect_handle_t self, audio_buffer_t* in, audio_
         return 0;
     }
 
-    e->dsp->process(in->raw, in->raw, in->frameCount, e->logVolume);
+    if (e->volumeTracking && e->sampleRate != 0 && e->dsp->isFloat()) {
+        float* samples = reinterpret_cast<float*>(in->raw);
+        float start, end;
+        float volume = SoundBooster_trackVolume(e, samples, in->frameCount, &start, &end);
+        SoundBooster_applyGain(samples, in->frameCount, start, end, false);
+        e->dsp->process(in->raw, in->raw, in->frameCount, fmaxf(e->logVolume + volume, -100.0f));
+        SoundBooster_applyGain(samples, in->frameCount, start, end, true);
+    } else {
+        e->dsp->process(in->raw, in->raw, in->frameCount, e->logVolume);
+    }
 
     if (in->raw != out->raw) {
         // Stereo float: 2 channels * 4 bytes per frame.
@@ -276,12 +435,12 @@ static int SoundBooster_setVolume(SoundBoosterEffect* e, uint32_t* vol) {
 }
 
 static int SoundBooster_init(SoundBoosterEffect* e, effect_config_t* config) {
-    uint32_t mode = SB_MODE_DEFAULT;
+    uint32_t mode = SoundBooster_defaultMode();
     if (config != nullptr && config->inputCfg.samplingRate > SB_MODE_MAX) {
         mode = config->inputCfg.samplingRate;
         if (mode > SB_MODE_MAX) {
             ALOGE("Invalid SoundBooster mode");
-            mode = SB_MODE_DEFAULT;
+            mode = SoundBooster_defaultMode();
         }
     }
     e->mode = mode;
@@ -292,6 +451,9 @@ static int SoundBooster_init(SoundBoosterEffect* e, effect_config_t* config) {
     e->dsp->setSessionId(e->sessionId);
     e->rotation = 0;
     e->spkMode = 0;
+    e->volumeTracking = property_get_bool(SB_PROP_VOLUME_TRACKING, false);
+    e->trackGain = 1.0f;
+    e->trackHold = 0;
     // EFFECT_CMD_ENABLE transitions state to active.
     e->state = EFFECT_STATE_INITIALIZED;
     return 0;
@@ -307,6 +469,7 @@ static int SoundBooster_setConfig(SoundBoosterEffect* e, effect_config_t* config
     }
     e->dsp->init(config->inputCfg.samplingRate,
                  static_cast<audio_format_t>(config->inputCfg.format));
+    e->sampleRate = config->inputCfg.samplingRate;
     return 0;
 }
 
@@ -396,6 +559,13 @@ static int SoundBooster_command(effect_handle_t self, uint32_t cmdCode, uint32_t
                         }
                         return 0;
                     }
+                    case PARAM_STREAM_GAIN: {
+                        int32_t value = *reinterpret_cast<int32_t*>(param->data + 4);
+                        if (e->streamGain.exchange(value) != value) {
+                            ALOGI("Stream gain %d mB", value);
+                        }
+                        return 0;
+                    }
                     case PARAM_READ_PARAM: {
                         if (e->dsp != nullptr) {
                             e->dsp->readParam();
@@ -436,6 +606,9 @@ static int SoundBooster_command(effect_handle_t self, uint32_t cmdCode, uint32_t
         case EFFECT_CMD_DUMP:
             ALOGI("[context] mCurDevice: %d, mSpkmode: %d, rotation_info: %d, flatMotion_info: %d",
                   e->curDevice, e->spkMode, e->rotation, e->flatMotion);
+            ALOGI("[volume] mode: %d, tracking: %d, stream gain: %d mB, volume: %.1f dB", e->mode,
+                  e->volumeTracking, e->streamGain.load(),
+                  e->logVolume - 20.0f * log10f(e->trackGain));
             return 0;
 
         default:
@@ -486,6 +659,11 @@ static int SoundBoosterLib_Create(const effect_uuid_t* uuid, int32_t sessionId, 
     e->flatMotion = 0;
     e->spkMode = 0;
     e->dsp = nullptr;
+    e->sampleRate = 0;
+    e->volumeTracking = false;
+    e->streamGain = SB_STREAM_GAIN_UNKNOWN;
+    e->trackGain = 1.0f;
+    e->trackHold = 0;
 
     *handle = reinterpret_cast<effect_handle_t>(e);
     return 0;
