@@ -40,6 +40,9 @@ public class SoundBoosterStageService extends Service {
     private static final UUID EFFECT_IMPL_SOUNDBOOSTER =
             UUID.fromString("50de45f0-5d4c-11e5-a837-0800200c9a66");
 
+    private static final AudioAttributes MEDIA_ATTRIBUTES =
+            new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build();
+
     private static final int SB_PRIORITY = 100;
     private static final int SB_SESSION = 0;
 
@@ -349,67 +352,48 @@ public class SoundBoosterStageService extends Service {
         } catch (SecurityException ignored) {
         }
 
-        try {
-            AudioDeviceInfo[] devices = mAudioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
-            if (devices != null) {
-                for (AudioDeviceInfo dev : devices) {
-                    if (isExternalDevice(dev.getType())) {
-                        mBypassReason = "connected device " + deviceTypeName(dev.getType());
-                        return false;
-                    }
-                }
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "getDevices failed", e);
+        // Only the device that media plays on matters: a headset that is connected while media
+        // has been moved to the speaker must not turn the effect off.
+        int mediaDevice = getMediaDeviceType();
+        if (mediaDevice != AudioDeviceInfo.TYPE_UNKNOWN && isExternalDevice(mediaDevice)) {
+            mBypassReason = "media on " + deviceTypeName(mediaDevice);
+            return false;
         }
 
+        return true;
+    }
+
+    /**
+     * Type of the device that media plays on: that of a media or game stream that plays, else
+     * the device the audio policy routes media to, else TYPE_UNKNOWN.
+     */
+    private int getMediaDeviceType() {
         try {
-            List<AudioPlaybackConfiguration> configs =
-                    mAudioManager.getActivePlaybackConfigurations();
-            if (configs != null && !configs.isEmpty()) {
-                for (AudioPlaybackConfiguration cfg : configs) {
-                    AudioDeviceInfo outDevice = cfg.getAudioDeviceInfo();
-                    if (outDevice != null && isExternalDevice(outDevice.getType())) {
-                        mBypassReason = "active device " + deviceTypeName(outDevice.getType());
-                        return false;
-                    }
-
-                    if (!cfg.isActive()) {
-                        continue;
-                    }
-
-                    AudioAttributes attr = cfg.getAudioAttributes();
-                    if (attr != null
-                            && attr.getUsage() != AudioAttributes.USAGE_MEDIA
-                            && attr.getUsage() != AudioAttributes.USAGE_GAME) {
-                        continue;
-                    }
-
-                    if (outDevice != null
-                            && outDevice.getType() != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-                            && outDevice.getType() != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE) {
-                        mBypassReason = "active device " + deviceTypeName(outDevice.getType());
-                        return false;
-                    }
+            for (AudioPlaybackConfiguration cfg : mAudioManager.getActivePlaybackConfigurations()) {
+                AudioAttributes attr = cfg.getAudioAttributes();
+                AudioDeviceInfo outDevice = cfg.getAudioDeviceInfo();
+                if (!cfg.isActive() || attr == null || outDevice == null) {
+                    continue;
                 }
-            } else {
-                try {
-                    if (mAudioManager.isWiredHeadsetOn()) {
-                        mBypassReason = "Wired Headset";
-                        return false;
-                    }
-                    if (mAudioManager.isBluetoothScoOn() || mAudioManager.isBluetoothA2dpOn()) {
-                        mBypassReason = "Bluetooth";
-                        return false;
-                    }
-                } catch (Exception ignored) {
+                if (attr.getUsage() == AudioAttributes.USAGE_MEDIA
+                        || attr.getUsage() == AudioAttributes.USAGE_GAME) {
+                    return outDevice.getType();
                 }
             }
         } catch (Exception e) {
             Log.w(TAG, "getActivePlaybackConfigurations failed", e);
         }
 
-        return true;
+        try {
+            List<AudioDeviceInfo> devices =
+                    mAudioManager.getAudioDevicesForAttributes(MEDIA_ATTRIBUTES);
+            if (devices != null && !devices.isEmpty()) {
+                return devices.get(0).getType();
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "getAudioDevicesForAttributes failed", e);
+        }
+        return AudioDeviceInfo.TYPE_UNKNOWN;
     }
 
     private static boolean isExternalDevice(int type) {
