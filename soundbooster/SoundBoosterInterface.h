@@ -114,7 +114,10 @@ static inline int compatBuffClear(ISoundBooster* booster) {
     return booster->BuffClear();
 }
 
-static inline int compatExe(ISoundBooster* booster, void* in, void* out, int frames, float volume) {
+// The first buffer is the output. The four-speaker libraries take stereo and return four
+// channels, so the two must not be the same buffer there.
+static inline int compatExe(ISoundBooster* booster, void* out, const void* in, int frames,
+                            float volume) {
     if (booster == nullptr) {
         return -EINVAL;
     }
@@ -122,7 +125,21 @@ static inline int compatExe(ISoundBooster* booster, void* in, void* out, int fra
     static const auto fn =
             reinterpret_cast<ExeFn>(dlsym(RTLD_DEFAULT, "_ZN22SoundBooster_Interface3ExeEPvPKvif"));
     if (fn != nullptr) {
-        return fn(booster, in, out, frames, volume);
+        return fn(booster, out, in, frames, volume);
     }
-    return booster->Exe(in, out, frames, volume);
+    return booster->Exe(out, const_cast<void*>(in), frames, volume);
+}
+
+// Only the four-speaker libraries (lib_SoundBooster_ver_Quad_*.so) have this.
+static inline int compatOnOff(ISoundBooster* booster, int on) {
+    if (booster == nullptr) {
+        return -EINVAL;
+    }
+    typedef int (*OnOffFn)(void*, int);
+    static const auto fn = reinterpret_cast<OnOffFn>(
+            dlsym(RTLD_DEFAULT, "_ZN22SoundBooster_Interface17SoundBoosterOnOffEi"));
+    if (fn == nullptr) {
+        return -ENOSYS;
+    }
+    return fn(booster, on);
 }
