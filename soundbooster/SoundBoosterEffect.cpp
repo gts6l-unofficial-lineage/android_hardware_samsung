@@ -10,6 +10,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -56,20 +57,24 @@ static const char* const SB_PROP_VOLUME_TABLE = "ro.vendor.audio.soundbooster.vo
 // Follow the stream volume that PARAM_STREAM_GAIN reports, see SoundBooster_trackVolume().
 static const char* const SB_PROP_VOLUME_TRACKING = "ro.vendor.audio.soundbooster.volume_tracking";
 // Channels the library returns: 2, or 4 for the libraries that drive four speakers
-// (lib_SoundBooster_ver_Quad_*.so). Those take stereo and give every speaker its own tuning,
-// so the output the effect sits on must have four channels, see SoundBooster_processQuad().
+// (lib_SoundBooster_ver_Quad_*.so). Those take stereo and give every speaker its own tuning.
+// The framework cannot hand an output four channels when it mixes two, so the audio HAL runs
+// them behind the mix, see SoundBooster_endpointProcess(), and the effect only controls them.
 static const char* const SB_PROP_CHANNELS = "ro.vendor.audio.soundbooster.channels";
 
 constexpr size_t SB_VOLUME_STEPS = 16;
 
 constexpr uint32_t SB_CHANNELS_STEREO = 2;
 constexpr uint32_t SB_CHANNELS_QUAD = 4;
-// Frames the library takes per call when its input is not the buffer of the framework.
-constexpr size_t SB_SCRATCH_FRAMES = 1024;
+// Frames the library takes per call when it runs behind the mix.
+constexpr size_t SB_ENDPOINT_FRAMES = 1024;
 
 constexpr int32_t SB_STREAM_GAIN_UNKNOWN = INT32_MIN;
 // Largest gain that undoes the stream volume. A volume below -50 dB switches the library off.
 constexpr float SB_TRACK_MAX_DB = 48.0f;
+// An effect that moves to another output is disabled and enabled again: time the endpoints
+// keep running without an enabled effect.
+constexpr int64_t SB_ENDPOINT_GRACE_NS = 500000000;
 // Level above full scale at which the signal counts as louder than the reported volume.
 constexpr float SB_TRACK_OVER = 1.26f;
 // After that, time to wait before the gain rises again.
@@ -105,7 +110,7 @@ class SoundBooster {
     void setFlatMotion(int flat);
     void readParam();
     bool isEnabledDevice(uint32_t device);
-    void setDevice(uint32_t device);
+    void setOn(bool on);
     void setSessionId(int32_t sessionId);
 
   private:
@@ -250,26 +255,29 @@ void SoundBooster::readParam() {
 }
 
 bool SoundBooster::isEnabledDevice(uint32_t device) {
-    if (mChannels == SB_CHANNELS_QUAD) {
-        // The audio HAL keeps four channels as long as the speakers are among the devices,
-        // so the effect must keep filling them. setDevice() takes the tuning out then.
-        return (device & AUDIO_DEVICE_BIT_IN) == 0 && (device & AUDIO_DEVICE_OUT_SPEAKER) != 0;
-    }
     return device == AUDIO_DEVICE_OUT_SPEAKER;
 }
 
-void SoundBooster::setDevice(uint32_t device) {
+void SoundBooster::setOn(bool on) {
     if (mInterface == nullptr || mChannels != SB_CHANNELS_QUAD) {
         return;
     }
     // As the stock effect: the tuning is for the speakers alone. Switched off, the library
     // copies left and right to the two speakers of each side.
-    compatOnOff(mInterface, device == AUDIO_DEVICE_OUT_SPEAKER);
+    compatOnOff(mInterface, on);
 }
 
 void SoundBooster::setSessionId(int32_t sessionId) {
     mSessionId = sessionId;
 }
+
+// State of the volume tracking, see SoundBooster_trackVolume().
+struct SoundBoosterTracking {
+    bool enabled;
+    uint32_t sampleRate;
+    float gain;
+    uint32_t hold;
+};
 
 struct SoundBoosterEffect {
     const struct effect_interface_s* itfe;
@@ -285,17 +293,46 @@ struct SoundBoosterEffect {
     int32_t flatMotion;
     int32_t spkMode;
     SoundBooster* dsp;
-    uint32_t sampleRate;
-    // Channels of the buffers of the framework and of the library. A library for four speakers
-    // on a stereo output cannot work: the effect passes the signal through then.
+    // Channels of the buffers of the framework and of the library. With a library for four
+    // speakers the effect passes the signal through and only controls the endpoints.
     uint32_t channels;
     uint32_t dspChannels;
-    std::vector<float> scratch;
-    bool volumeTracking;
+    SoundBoosterTracking tracking;
     std::atomic<int32_t> streamGain;
-    float trackGain;
-    uint32_t trackHold;
 };
+
+/*
+ * With a library for four speakers the audio HAL runs one instance of it per output, behind
+ * the mix (an endpoint), as the stock framework does. The effect that SoundBoosterStage
+ * attaches says whether they run and with what settings; the effect and the audio HAL live in
+ * the same process.
+ */
+struct SoundBoosterControl {
+    // Enabled effects: the endpoints run while there is one.
+    std::atomic<int32_t> active{0};
+    // When the last one was disabled (CLOCK_MONOTONIC).
+    std::atomic<int64_t> inactiveSinceNs{0};
+    std::atomic<int32_t> rotation{0};
+    std::atomic<int32_t> flatMotion{0};
+    std::atomic<int32_t> streamGain{SB_STREAM_GAIN_UNKNOWN};
+    std::atomic<float> logVolume{-100.0f};
+    // Raised when the parameter file is to be read again.
+    std::atomic<uint32_t> paramGeneration{0};
+};
+
+static SoundBoosterControl gControl;
+
+static int64_t SoundBooster_nowNs() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000000000 + ts.tv_nsec;
+}
+
+static void SoundBooster_controlDisabled() {
+    if (gControl.active.fetch_sub(1) == 1) {
+        gControl.inactiveSinceNs.store(SoundBooster_nowNs());
+    }
+}
 
 static uint32_t SoundBooster_defaultMode() {
     int32_t mode = property_get_int32(SB_PROP_MODE, SB_MODE_DEFAULT);
@@ -320,10 +357,10 @@ static uint32_t SoundBooster_defaultMode() {
  *
  * Sets the gains at the start and the end of the buffer, returns the volume in dB.
  */
-static float SoundBooster_trackVolume(SoundBoosterEffect* e, const float* samples, size_t frames,
-                                      float* gainStart, float* gainEnd) {
+static float SoundBooster_trackVolume(SoundBoosterTracking* t, int32_t streamGain,
+                                      const float* samples, size_t frames, float* gainStart,
+                                      float* gainEnd) {
     float want = 1.0f;
-    int32_t streamGain = e->streamGain.load(std::memory_order_relaxed);
     if (streamGain != SB_STREAM_GAIN_UNKNOWN) {
         float db = fminf(fmaxf(streamGain * -0.01f, 0.0f), SB_TRACK_MAX_DB);
         want = powf(10.0f, db / 20.0f);
@@ -336,16 +373,16 @@ static float SoundBooster_trackVolume(SoundBoosterEffect* e, const float* sample
 
     // The library delays the signal, so the two gains do not cancel while they change. Change
     // them slowly enough for that not to matter.
-    float seconds = static_cast<float>(frames) / static_cast<float>(e->sampleRate);
+    float seconds = static_cast<float>(frames) / static_cast<float>(t->sampleRate);
     float slew = powf(10.0f, SB_TRACK_SLEW_DB_PER_S * seconds / 20.0f);
-    float start = e->trackGain;
+    float start = t->gain;
     float end = start;
     if (want <= start) {
         end = fmaxf(want, start / slew);
-    } else if (e->trackHold > frames) {
-        e->trackHold -= frames;
+    } else if (t->hold > frames) {
+        t->hold -= frames;
     } else {
-        e->trackHold = 0;
+        t->hold = 0;
         end = fminf(want, start * slew);
     }
 
@@ -353,10 +390,10 @@ static float SoundBooster_trackVolume(SoundBoosterEffect* e, const float* sample
         float limit = fmaxf(1.0f / peak, 1.0f);
         start = fminf(start, limit);
         end = fminf(end, limit);
-        e->trackHold = static_cast<uint32_t>(SB_TRACK_HOLD_S * static_cast<float>(e->sampleRate));
+        t->hold = static_cast<uint32_t>(SB_TRACK_HOLD_S * static_cast<float>(t->sampleRate));
     }
 
-    e->trackGain = end;
+    t->gain = end;
     *gainStart = start;
     *gainEnd = end;
     return -20.0f * log10f(end);
@@ -381,36 +418,20 @@ static void SoundBooster_applyGain(float* samples, size_t frames, uint32_t chann
 
 /*
  * Runs the library on stereo and scales what it returns, which has two or four channels, back
- * by the gain of the volume tracking. out and in may be the same buffer for a stereo library.
+ * by the gain of the volume tracking. out and in may be the same buffer for a stereo library;
+ * in is changed.
  */
-static void SoundBooster_run(SoundBoosterEffect* e, float* out, float* in, size_t frames) {
-    if (e->volumeTracking && e->sampleRate != 0) {
+static void SoundBooster_run(SoundBooster* dsp, uint32_t dspChannels, SoundBoosterTracking* t,
+                             int32_t streamGain, float logVolume, float* out, float* in,
+                             size_t frames) {
+    if (t->enabled && t->sampleRate != 0) {
         float start, end;
-        float volume = SoundBooster_trackVolume(e, in, frames, &start, &end);
+        float volume = SoundBooster_trackVolume(t, streamGain, in, frames, &start, &end);
         SoundBooster_applyGain(in, frames, SB_CHANNELS_STEREO, start, end, false);
-        e->dsp->process(out, in, frames, fmaxf(e->logVolume + volume, -100.0f));
-        SoundBooster_applyGain(out, frames, e->dspChannels, start, end, true);
+        dsp->process(out, in, frames, fmaxf(logVolume + volume, -100.0f));
+        SoundBooster_applyGain(out, frames, dspChannels, start, end, true);
     } else {
-        e->dsp->process(out, in, frames, e->logVolume);
-    }
-}
-
-/*
- * A library for four speakers: the framework mixes stereo into the front pair of its four
- * channels. The library takes that pair, with the back pair folded in for the rare track that
- * has one, and fills all four channels, one per speaker.
- */
-static void SoundBooster_processQuad(SoundBoosterEffect* e, float* samples, size_t frames) {
-    float* stereo = e->scratch.data();
-    while (frames > 0) {
-        size_t n = frames < SB_SCRATCH_FRAMES ? frames : SB_SCRATCH_FRAMES;
-        for (size_t i = 0; i < n; i++) {
-            stereo[2 * i] = samples[4 * i] + samples[4 * i + 2];
-            stereo[2 * i + 1] = samples[4 * i + 1] + samples[4 * i + 3];
-        }
-        SoundBooster_run(e, samples, stereo, n);
-        samples += 4 * n;
-        frames -= n;
+        dsp->process(out, in, frames, logVolume);
     }
 }
 
@@ -422,9 +443,6 @@ static int SoundBooster_process(effect_handle_t self, audio_buffer_t* in, audio_
     if (e->state != EFFECT_STATE_ACTIVE) {
         return -ENODATA;
     }
-    if (e->dsp == nullptr) {
-        return -EINVAL;
-    }
     if (in == nullptr || out == nullptr) {
         return -EINVAL;
     }
@@ -432,6 +450,16 @@ static int SoundBooster_process(effect_handle_t self, audio_buffer_t* in, audio_
         return -EINVAL;
     }
     if (in->frameCount == 0 || in->frameCount != out->frameCount) {
+        return -EINVAL;
+    }
+    if (e->dspChannels == SB_CHANNELS_QUAD) {
+        // The endpoints do the work.
+        if (in->raw != out->raw) {
+            memcpy(out->raw, in->raw, in->frameCount * e->channels * sizeof(float));
+        }
+        return 0;
+    }
+    if (e->dsp == nullptr) {
         return -EINVAL;
     }
 
@@ -446,11 +474,11 @@ static int SoundBooster_process(effect_handle_t self, audio_buffer_t* in, audio_
         return 0;
     }
 
-    if (e->dspChannels == SB_CHANNELS_QUAD) {
-        SoundBooster_processQuad(e, reinterpret_cast<float*>(in->raw), in->frameCount);
-    } else if (e->dsp->isFloat()) {
+    if (e->dsp->isFloat()) {
         float* samples = reinterpret_cast<float*>(in->raw);
-        SoundBooster_run(e, samples, samples, in->frameCount);
+        SoundBooster_run(e->dsp, e->dspChannels, &e->tracking,
+                         e->streamGain.load(std::memory_order_relaxed), e->logVolume, samples,
+                         samples, in->frameCount);
     } else {
         e->dsp->process(in->raw, in->raw, in->frameCount, e->logVolume);
     }
@@ -471,11 +499,12 @@ static int SoundBooster_setDevice(SoundBoosterEffect* e, uint32_t device) {
     }
     bool wasEnabled = e->enabled;
     e->curDevice = device;
+    if (e->dspChannels == SB_CHANNELS_QUAD) {
+        // Every endpoint follows the device of its own output.
+        return 0;
+    }
     bool enabled = e->dsp != nullptr ? e->dsp->isEnabledDevice(device) : false;
     e->enabled = enabled;
-    if (e->dsp != nullptr) {
-        e->dsp->setDevice(device);
-    }
     if (!wasEnabled && enabled) {
         ALOGI("SB_reset SoundBooster sessionId(%d)", e->sessionId);
         if (e->dsp != nullptr) {
@@ -502,6 +531,9 @@ static int SoundBooster_setVolume(SoundBoosterEffect* e, uint32_t* vol) {
     e->rightVolume = right;
     float maxVol = left > right ? left : right;
     e->logVolume = logf(maxVol + 1e-05f) * 8.68589f;
+    if (e->dspChannels == SB_CHANNELS_QUAD) {
+        gControl.logVolume.store(e->logVolume, std::memory_order_relaxed);
+    }
     return 0;
 }
 
@@ -525,21 +557,22 @@ static int SoundBooster_init(SoundBoosterEffect* e, effect_config_t* config) {
         }
     }
     e->mode = mode;
-    if (e->dsp == nullptr) {
-        e->dspChannels = SoundBooster_dspChannels();
+    if (e->dsp == nullptr && e->dspChannels != SB_CHANNELS_QUAD) {
         e->dsp = new SoundBooster(mode, e->dspChannels);
-        if (e->dspChannels == SB_CHANNELS_QUAD) {
-            e->scratch.resize(SB_SCRATCH_FRAMES * SB_CHANNELS_STEREO);
-        }
         ALOGI("Allocate SoundBooster mode:%d channels:%u", e->mode, e->dspChannels);
     }
-    e->dsp->setSessionId(e->sessionId);
+    if (e->dsp != nullptr) {
+        e->dsp->setSessionId(e->sessionId);
+    }
     e->rotation = 0;
     e->spkMode = 0;
-    e->volumeTracking = property_get_bool(SB_PROP_VOLUME_TRACKING, false);
-    e->trackGain = 1.0f;
-    e->trackHold = 0;
+    e->tracking.enabled = property_get_bool(SB_PROP_VOLUME_TRACKING, false);
+    e->tracking.gain = 1.0f;
+    e->tracking.hold = 0;
     // EFFECT_CMD_ENABLE transitions state to active.
+    if (e->state == EFFECT_STATE_ACTIVE && e->dspChannels == SB_CHANNELS_QUAD) {
+        SoundBooster_controlDisabled();
+    }
     e->state = EFFECT_STATE_INITIALIZED;
     return 0;
 }
@@ -549,27 +582,25 @@ static int SoundBooster_setConfig(SoundBoosterEffect* e, effect_config_t* config
         return -EINVAL;
     }
     if (config->inputCfg.samplingRate != config->outputCfg.samplingRate ||
-        config->inputCfg.format != config->outputCfg.format || e->dsp == nullptr) {
+        config->inputCfg.format != config->outputCfg.format) {
         return -EINVAL;
     }
     if (e->dspChannels == SB_CHANNELS_QUAD) {
-        // The framework offers the channels of the output and then stereo. Stereo is taken to
-        // keep the chain of that output intact, but nothing can be done on it.
-        uint32_t channels = audio_channel_count_from_out_mask(config->inputCfg.channels);
+        // The effect passes any output through, the endpoints process the speakers.
         if (config->inputCfg.channels != config->outputCfg.channels ||
-            (channels != SB_CHANNELS_QUAD && channels != SB_CHANNELS_STEREO) ||
             config->inputCfg.format != AUDIO_FORMAT_PCM_FLOAT) {
             return -EINVAL;
         }
-        if (channels != SB_CHANNELS_QUAD) {
-            ALOGW("Output with %u channels, the library needs %u: not processing", channels,
-                  SB_CHANNELS_QUAD);
-        }
-        e->channels = channels;
+        e->channels = audio_channel_count_from_out_mask(config->inputCfg.channels);
+        e->tracking.sampleRate = config->inputCfg.samplingRate;
+        return 0;
+    }
+    if (e->dsp == nullptr) {
+        return -EINVAL;
     }
     e->dsp->init(config->inputCfg.samplingRate,
                  static_cast<audio_format_t>(config->inputCfg.format));
-    e->sampleRate = config->inputCfg.samplingRate;
+    e->tracking.sampleRate = config->inputCfg.samplingRate;
     if (e->rotation != 0) {
         // The parameters were loaded again, as when the effect moves to another output.
         e->dsp->setRotation(e->rotation);
@@ -621,6 +652,9 @@ static int SoundBooster_command(effect_handle_t self, uint32_t cmdCode, uint32_t
                 return -ENODATA;
             }
             e->state = EFFECT_STATE_ACTIVE;
+            if (e->dspChannels == SB_CHANNELS_QUAD) {
+                gControl.active.fetch_add(1);
+            }
             *reinterpret_cast<int*>(replyData) = 0;
             return 0;
 
@@ -632,6 +666,9 @@ static int SoundBooster_command(effect_handle_t self, uint32_t cmdCode, uint32_t
                 return -ENODATA;
             }
             e->state = EFFECT_STATE_INITIALIZED;
+            if (e->dspChannels == SB_CHANNELS_QUAD) {
+                SoundBooster_controlDisabled();
+            }
             *reinterpret_cast<int*>(replyData) = 0;
             return 0;
 
@@ -648,6 +685,7 @@ static int SoundBooster_command(effect_handle_t self, uint32_t cmdCode, uint32_t
                     case PARAM_FLAT_MOTION: {
                         int32_t value = *reinterpret_cast<int32_t*>(param->data + 4);
                         e->flatMotion = value;
+                        gControl.flatMotion.store(value);
                         if (e->dsp != nullptr) {
                             e->dsp->setFlatMotion(value);
                         }
@@ -655,6 +693,7 @@ static int SoundBooster_command(effect_handle_t self, uint32_t cmdCode, uint32_t
                     }
                     case PARAM_ROTATION: {
                         int32_t value = *reinterpret_cast<int32_t*>(param->data + 4);
+                        gControl.rotation.store(value);
                         if (e->rotation != value) {
                             e->rotation = value;
                             if (e->dsp != nullptr) {
@@ -665,12 +704,14 @@ static int SoundBooster_command(effect_handle_t self, uint32_t cmdCode, uint32_t
                     }
                     case PARAM_STREAM_GAIN: {
                         int32_t value = *reinterpret_cast<int32_t*>(param->data + 4);
+                        gControl.streamGain.store(value);
                         if (e->streamGain.exchange(value) != value) {
                             ALOGI("Stream gain %d mB", value);
                         }
                         return 0;
                     }
                     case PARAM_READ_PARAM: {
+                        gControl.paramGeneration.fetch_add(1);
                         if (e->dsp != nullptr) {
                             e->dsp->readParam();
                         }
@@ -711,8 +752,8 @@ static int SoundBooster_command(effect_handle_t self, uint32_t cmdCode, uint32_t
             ALOGI("[context] mCurDevice: %d, mSpkmode: %d, rotation_info: %d, flatMotion_info: %d",
                   e->curDevice, e->spkMode, e->rotation, e->flatMotion);
             ALOGI("[volume] mode: %d, tracking: %d, stream gain: %d mB, volume: %.1f dB", e->mode,
-                  e->volumeTracking, e->streamGain.load(),
-                  e->logVolume - 20.0f * log10f(e->trackGain));
+                  e->tracking.enabled, e->streamGain.load(),
+                  e->logVolume - 20.0f * log10f(e->tracking.gain));
             return 0;
 
         default:
@@ -763,13 +804,10 @@ static int SoundBoosterLib_Create(const effect_uuid_t* uuid, int32_t sessionId, 
     e->flatMotion = 0;
     e->spkMode = 0;
     e->dsp = nullptr;
-    e->sampleRate = 0;
     e->channels = SB_CHANNELS_STEREO;
-    e->dspChannels = SB_CHANNELS_STEREO;
-    e->volumeTracking = false;
+    e->dspChannels = SoundBooster_dspChannels();
+    e->tracking = {false, 0, 1.0f, 0};
     e->streamGain = SB_STREAM_GAIN_UNKNOWN;
-    e->trackGain = 1.0f;
-    e->trackHold = 0;
 
     *handle = reinterpret_cast<effect_handle_t>(e);
     return 0;
@@ -779,6 +817,9 @@ static int SoundBoosterLib_Release(effect_handle_t handle) {
     SoundBoosterEffect* e = reinterpret_cast<SoundBoosterEffect*>(handle);
     if (e == nullptr) {
         return -EINVAL;
+    }
+    if (e->state == EFFECT_STATE_ACTIVE && e->dspChannels == SB_CHANNELS_QUAD) {
+        SoundBooster_controlDisabled();
     }
     e->state = EFFECT_STATE_UNINITIALIZED;
     if (e->dsp != nullptr) {
@@ -846,6 +887,112 @@ extern "C" __attribute__((visibility("default"))) void SoundBooster_PADRC_Normal
     } while (frames > 0);
 }
 #endif
+
+/*
+ * Endpoints: the library for four speakers behind the mix of one output, run by the audio HAL
+ * (the stock framework runs it there too). Each output has its own instance; the settings come
+ * from the effect, see SoundBoosterControl. An endpoint is used by one thread at a time.
+ */
+struct SoundBoosterEndpoint {
+    SoundBooster* dsp;
+    SoundBoosterTracking tracking;
+    bool active;
+    int on;
+    int32_t rotation;
+    int32_t flatMotion;
+    uint32_t paramGeneration;
+};
+
+extern "C" __attribute__((visibility("default"))) SoundBoosterEndpoint*
+SoundBooster_endpointCreate(uint32_t sampleRate) {
+    if (SoundBooster_dspChannels() != SB_CHANNELS_QUAD) {
+        return nullptr;
+    }
+
+    auto ep = new SoundBoosterEndpoint();
+    ep->dsp = new SoundBooster(SoundBooster_defaultMode(), SB_CHANNELS_QUAD);
+    if (ep->dsp->init(sampleRate, AUDIO_FORMAT_PCM_FLOAT) != 0) {
+        delete ep->dsp;
+        delete ep;
+        return nullptr;
+    }
+    ep->tracking = {property_get_bool(SB_PROP_VOLUME_TRACKING, false) != 0, sampleRate, 1.0f, 0};
+    ep->active = false;
+    ep->on = -1;
+    // What the library starts with.
+    ep->rotation = 0;
+    ep->flatMotion = 0;
+    ep->paramGeneration = gControl.paramGeneration.load();
+    ALOGI("Endpoint at %u Hz", sampleRate);
+    return ep;
+}
+
+extern "C" __attribute__((visibility("default"))) void SoundBooster_endpointRelease(
+        SoundBoosterEndpoint* ep) {
+    if (ep == nullptr) {
+        return;
+    }
+    delete ep->dsp;
+    delete ep;
+}
+
+/*
+ * Stereo in (changed by the call), four channels out, one per speaker, as float. speaker is
+ * false while the output plays on another device besides the speakers: the library then copies
+ * left and right to the speakers of each side without its tuning, as the stock effect does.
+ * Returns -ENODATA, and leaves out alone, while no effect is enabled.
+ */
+extern "C" __attribute__((visibility("default"))) int SoundBooster_endpointProcess(
+        SoundBoosterEndpoint* ep, float* out, float* in, size_t frames, bool speaker) {
+    if (ep == nullptr) {
+        return -EINVAL;
+    }
+    if (gControl.active.load() <= 0 &&
+        (!ep->active ||
+         SoundBooster_nowNs() - gControl.inactiveSinceNs.load() > SB_ENDPOINT_GRACE_NS)) {
+        ep->active = false;
+        return -ENODATA;
+    }
+    if (!ep->active) {
+        ep->dsp->clear();
+        ep->tracking.gain = 1.0f;
+        ep->tracking.hold = 0;
+        ep->active = true;
+    }
+
+    const uint32_t generation = gControl.paramGeneration.load();
+    if (generation != ep->paramGeneration) {
+        ep->paramGeneration = generation;
+        ep->dsp->readParam();
+        ep->rotation = 0;
+    }
+    const int32_t rotation = gControl.rotation.load();
+    if (rotation != ep->rotation) {
+        ep->rotation = rotation;
+        ep->dsp->setRotation(rotation);
+    }
+    const int32_t flatMotion = gControl.flatMotion.load();
+    if (flatMotion != ep->flatMotion) {
+        ep->flatMotion = flatMotion;
+        ep->dsp->setFlatMotion(flatMotion);
+    }
+    if (ep->on != static_cast<int>(speaker)) {
+        ep->on = speaker;
+        ep->dsp->setOn(speaker);
+    }
+
+    const int32_t streamGain = gControl.streamGain.load(std::memory_order_relaxed);
+    const float logVolume = gControl.logVolume.load(std::memory_order_relaxed);
+    while (frames > 0) {
+        size_t n = frames < SB_ENDPOINT_FRAMES ? frames : SB_ENDPOINT_FRAMES;
+        SoundBooster_run(ep->dsp, SB_CHANNELS_QUAD, &ep->tracking, streamGain, logVolume, out, in,
+                         n);
+        in += SB_CHANNELS_STEREO * n;
+        out += SB_CHANNELS_QUAD * n;
+        frames -= n;
+    }
+    return 0;
+}
 
 static const audio_effect_library_t SOUNDBOOSTER_LIBRARY_INFO = {
         .tag = AUDIO_EFFECT_LIBRARY_TAG,
