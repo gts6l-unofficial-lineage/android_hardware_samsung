@@ -44,11 +44,15 @@ static const effect_descriptor_t SOUNDBOOSTER_DESCRIPTOR = {
 
 // Engine selected by the factory: 0 is the light one, 1 the music one, which follows the volume
 // in sixteen steps, and 2 the legacy one.
-constexpr uint32_t SB_MODE_DEFAULT = 2;
+constexpr uint32_t SB_MODE_LITE = 0;
+constexpr uint32_t SB_MODE_MUSIC = 1;
+constexpr uint32_t SB_MODE_LEGACY = 2;
+constexpr uint32_t SB_MODE_DEFAULT = SB_MODE_LEGACY;
 constexpr uint32_t SB_MODE_MAX = 2;
 
 // Optional configuration of the device.
-// Engine to use instead of SB_MODE_DEFAULT.
+// Engine to use instead of SB_MODE_DEFAULT, and on every endpoint instead of the engine of its
+// output, see SoundBooster_endpointMode().
 static const char* const SB_PROP_MODE = "ro.vendor.audio.soundbooster.mode";
 // Volume in dB at each of the sixteen steps, rising and separated by commas. The stock effect
 // carries this table and hands it to the library together with the parameter file. Without
@@ -316,6 +320,8 @@ struct SoundBoosterControl {
     std::atomic<int32_t> flatMotion{0};
     std::atomic<int32_t> streamGain{SB_STREAM_GAIN_UNKNOWN};
     std::atomic<float> logVolume{-100.0f};
+    // From the audio HAL, see SoundBooster_endpointSetAudioMode().
+    std::atomic<int32_t> audioMode{AUDIO_MODE_NORMAL};
     // Raised when the parameter file is to be read again.
     std::atomic<uint32_t> paramGeneration{0};
 };
@@ -895,6 +901,7 @@ extern "C" __attribute__((visibility("default"))) void SoundBooster_PADRC_Normal
  */
 struct SoundBoosterEndpoint {
     SoundBooster* dsp;
+    uint32_t mode;
     SoundBoosterTracking tracking;
     bool active;
     int on;
@@ -903,27 +910,49 @@ struct SoundBoosterEndpoint {
     uint32_t paramGeneration;
 };
 
+/*
+ * The engine the stock framework gives the output: the light one for the fast and raw outputs,
+ * the music one for the deep buffer output and the legacy one for the primary output.
+ */
+static uint32_t SoundBooster_endpointMode(audio_output_flags_t flags) {
+    if (property_get_int32(SB_PROP_MODE, -1) != -1) {
+        return SoundBooster_defaultMode();
+    }
+    if ((flags & (AUDIO_OUTPUT_FLAG_FAST | AUDIO_OUTPUT_FLAG_RAW)) != 0) {
+        return SB_MODE_LITE;
+    }
+    if (flags == AUDIO_OUTPUT_FLAG_DEEP_BUFFER) {
+        return SB_MODE_MUSIC;
+    }
+    return SB_MODE_LEGACY;
+}
+
+/* flags are those the output was opened with. */
 extern "C" __attribute__((visibility("default"))) SoundBoosterEndpoint*
-SoundBooster_endpointCreate(uint32_t sampleRate) {
+SoundBooster_endpointCreate(uint32_t sampleRate, audio_output_flags_t flags) {
     if (SoundBooster_dspChannels() != SB_CHANNELS_QUAD) {
         return nullptr;
     }
 
     auto ep = new SoundBoosterEndpoint();
-    ep->dsp = new SoundBooster(SoundBooster_defaultMode(), SB_CHANNELS_QUAD);
+    ep->mode = SoundBooster_endpointMode(flags);
+    ep->dsp = new SoundBooster(ep->mode, SB_CHANNELS_QUAD);
     if (ep->dsp->init(sampleRate, AUDIO_FORMAT_PCM_FLOAT) != 0) {
         delete ep->dsp;
         delete ep;
         return nullptr;
     }
-    ep->tracking = {property_get_bool(SB_PROP_VOLUME_TRACKING, false) != 0, sampleRate, 1.0f, 0};
+    // The stock framework reports the volume to the music engine only; the others always run
+    // at full volume, on the signal as the mixer hands it over.
+    ep->tracking = {ep->mode == SB_MODE_MUSIC && property_get_bool(SB_PROP_VOLUME_TRACKING, false),
+                    sampleRate, 1.0f, 0};
     ep->active = false;
     ep->on = -1;
     // What the library starts with.
     ep->rotation = 0;
     ep->flatMotion = 0;
     ep->paramGeneration = gControl.paramGeneration.load();
-    ALOGI("Endpoint at %u Hz", sampleRate);
+    ALOGI("Endpoint at %u Hz, flags %#x, mode %u", sampleRate, flags, ep->mode);
     return ep;
 }
 
@@ -936,10 +965,19 @@ extern "C" __attribute__((visibility("default"))) void SoundBooster_endpointRele
     delete ep;
 }
 
+/* The audio mode of the device, for all endpoints. */
+extern "C" __attribute__((visibility("default"))) void SoundBooster_endpointSetAudioMode(
+        audio_mode_t mode) {
+    gControl.audioMode.store(mode);
+}
+
 /*
  * Stereo in (changed by the call), four channels out, one per speaker, as float. speaker is
  * false while the output plays on another device besides the speakers: the library then copies
- * left and right to the speakers of each side without its tuning, as the stock effect does.
+ * left and right to the speakers of each side without its tuning, as the stock effect does. It
+ * would do the same with the legacy engine in MODE_IN_COMMUNICATION, but SoundBoosterStage
+ * disables the effect in that mode, which stops every endpoint first: the check below only
+ * matters to a client that keeps the effect enabled during a VoIP call.
  * Returns -ENODATA, and leaves out alone, while no effect is enabled.
  */
 extern "C" __attribute__((visibility("default"))) int SoundBooster_endpointProcess(
@@ -976,13 +1014,16 @@ extern "C" __attribute__((visibility("default"))) int SoundBooster_endpointProce
         ep->flatMotion = flatMotion;
         ep->dsp->setFlatMotion(flatMotion);
     }
-    if (ep->on != static_cast<int>(speaker)) {
-        ep->on = speaker;
-        ep->dsp->setOn(speaker);
+    const bool on = speaker && (ep->mode != SB_MODE_LEGACY ||
+                                gControl.audioMode.load() != AUDIO_MODE_IN_COMMUNICATION);
+    if (ep->on != static_cast<int>(on)) {
+        ep->on = on;
+        ep->dsp->setOn(on);
     }
 
     const int32_t streamGain = gControl.streamGain.load(std::memory_order_relaxed);
-    const float logVolume = gControl.logVolume.load(std::memory_order_relaxed);
+    const float logVolume =
+            ep->mode == SB_MODE_MUSIC ? gControl.logVolume.load(std::memory_order_relaxed) : 0.0f;
     while (frames > 0) {
         size_t n = frames < SB_ENDPOINT_FRAMES ? frames : SB_ENDPOINT_FRAMES;
         SoundBooster_run(ep->dsp, SB_CHANNELS_QUAD, &ep->tracking, streamGain, logVolume, out, in,
