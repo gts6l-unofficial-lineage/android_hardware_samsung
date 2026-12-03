@@ -66,6 +66,7 @@ public class SoundBoosterStageService extends Service {
     private AudioDeviceCallback mAudioDeviceCallback;
     private BroadcastReceiver mVolumeReceiver;
     private DisplayManager.DisplayListener mDisplayListener;
+    private AudioManager.AudioServerStateCallback mAudioServerStateCallback;
 
     private boolean mLastShouldEnable = false;
     private long mLastUpdateMs = 0;
@@ -177,6 +178,23 @@ public class SoundBoosterStageService extends Service {
         volumeFilter.addAction(AudioManager.MASTER_MUTE_CHANGED_ACTION);
         registerReceiver(mVolumeReceiver, volumeFilter, null, mHandler, Context.RECEIVER_EXPORTED);
 
+        // The effect does not survive a restart of the audio server.
+        mAudioServerStateCallback =
+                new AudioManager.AudioServerStateCallback() {
+                    @Override
+                    public void onAudioServerUp() {
+                        Log.i(TAG, "audio server restarted");
+                        setSbEnabled(false);
+                        mHandler.post(mUpdateRunnable);
+                    }
+                };
+        try {
+            mAudioManager.setAudioServerStateCallback(
+                    getMainExecutor(), mAudioServerStateCallback);
+        } catch (Exception e) {
+            Log.w(TAG, "setAudioServerStateCallback failed", e);
+        }
+
         if (mReportRotation) {
             mDisplayListener =
                     new DisplayManager.DisplayListener() {
@@ -219,6 +237,12 @@ public class SoundBoosterStageService extends Service {
         try {
             if (mVolumeReceiver != null) {
                 unregisterReceiver(mVolumeReceiver);
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            if (mAudioServerStateCallback != null) {
+                mAudioManager.clearAudioServerStateCallback();
             }
         } catch (Exception ignored) {
         }
