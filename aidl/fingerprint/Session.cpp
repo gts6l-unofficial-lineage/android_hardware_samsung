@@ -138,6 +138,13 @@ ndk::ScopedAStatus Session::authenticate(int64_t operationId,
                                          std::shared_ptr<ICancellationSignal>* out) {
     LOG(INFO) << "authenticate";
 
+    // A locked out sensor ends the operation with onLockoutTimed/onLockoutPermanent; do not
+    // start an identify in the legacy HAL that nobody would cancel.
+    if (checkSensorLockout()) {
+        *out = SharedRefBase::make<CancellationSignal>(this);
+        return ndk::ScopedAStatus::ok();
+    }
+
     int32_t error = mHal.ss_fingerprint_authenticate(operationId, mUserId);
     if (error) {
         LOG(ERROR) << "ss_fingerprint_authenticate failed: " << error;
@@ -493,6 +500,12 @@ void Session::notify(const fingerprint_msg_t* msg) {
             } else {
                 mCb->onAuthenticationFailed();
                 mLockoutTracker.addFailedAttempt();
+                if (mLockoutTracker.getMode() != LockoutMode::NONE) {
+                    // The framework ends the operation on a lockout without calling cancel(),
+                    // but the legacy HAL keeps identifying until it is cancelled and does not
+                    // serve other requests meanwhile. Stop it before reporting the lockout.
+                    mHal.ss_fingerprint_cancel();
+                }
                 checkSensorLockout();
             }
         } break;
